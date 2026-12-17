@@ -1,0 +1,17 @@
+transport:
+  listen: 127.0.0.1:8794
+  rpc_token_file: /run/r2/rpc
+  operator_token_file: /run/r2/operator
+naming:
+  prefix: spitzli-
+  owner: core-eu1
+token_file: /run/spitzli/vendor/cloudflare-r2-api
+# Cloudflare account that holds the buckets. Buckets are always created in
+# the EU jurisdiction with the location hint weur.
+account: "00000000000000000000000000000000"
+# Enabled features. Omitted means [buckets]; the others are opt-in:
+#   buckets      ensure, list and delete buckets (Workers R2 Storage Write)
+#   credentials  bucket-scoped S3 credentials (Account API Tokens Write)
+#   cors         replace CORS rules
+#   lifecycle    object expiry rule
+features: [buckets]

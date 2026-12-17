@@ -1,0 +1,16 @@
+transport:
+  listen: 127.0.0.1:8793
+  rpc_token_file: /run/cloudflare/rpc
+  operator_token_file: /run/cloudflare/operator
+naming:
+  prefix: spitzli-
+  owner: core-eu1
+token_file: /run/spitzli/vendor/cloudflare-api
+zone: "00000000000000000000000000000000"
+suffix: apps.example.com
+# Enabled features. Omitted means [address]; the others are opt-in:
+#   address  A and AAAA records of the instance address
+#   records  additional owned records below the address (TXT, MX, CAA, SRV, ...)
+#   proxy    proxied (orange-cloud) address and records
+#   tunnel   Cloudflare Tunnel per instance; needs Account Cloudflare Tunnel Edit
+features: [address]
