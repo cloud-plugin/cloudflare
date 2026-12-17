@@ -442,15 +442,22 @@ impl Cloudflare {
     /// <prefix><id> or a customer label. Labels never take the reserved prefix,
     /// and records stay bound to the installation through their comment.
     fn record_name(&self, installation: &str, label: &str) -> Result<String, Status> {
+        self.address_name(installation, label)?
+            .ok_or_else(|| Status::invalid_argument("invalid host label"))
+    }
+
+    /// Only a rejected customer label is unaddressable. A bad installation
+    /// ID is an error even on deletion. Empty labels use the managed name.
+    fn address_name(&self, installation: &str, label: &str) -> Result<Option<String>, Status> {
         let default = self.naming.resource(installation)?;
-        if label.is_empty() {
-            return Ok(format!("{default}.{}", self.suffix));
-        }
-        Ok(format!(
-            "{}.{}",
-            self.naming.host_label(label)?,
-            self.suffix
-        ))
+        let host = if label.is_empty() {
+            &default
+        } else if let Some(host) = self.naming.host_label(label) {
+            host
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(format!("{host}.{}", self.suffix)))
     }
 
     /// A name below the installation's address, for example `_acme-challenge`.
@@ -750,9 +757,14 @@ impl Dns for Cloudflare {
     ) -> Result<Response<AddressRemoval>, Status> {
         self.features.require("address")?;
         let request = request.into_inner();
-        let name = self.record_name(&request.installation_id, &request.host_label)?;
+        let name = self.address_name(&request.installation_id, &request.host_label)?;
         let request_id = correlation(request.context)?;
         self.account().await?;
+        let Some(name) = name else {
+            // EnsureAddress cannot have created this customer address.
+            tracing::info!(%request_id, installation = %request.installation_id, "Cloudflare address absent for invalid host label");
+            return Ok(Response::new(AddressRemoval { removed: false }));
+        };
         let _write = self.write.lock().await;
         let removed = self
             .remove(&name, &request.installation_id, |record| {

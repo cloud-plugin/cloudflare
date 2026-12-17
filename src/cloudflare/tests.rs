@@ -290,6 +290,37 @@ async fn native_dns_rejects_foreign_records_and_replays_its_own_create() {
 }
 
 #[tokio::test]
+async fn invalid_host_cannot_mask_account_failures() {
+    for (status, expected) in [
+        (StatusCode::FORBIDDEN, Code::PermissionDenied),
+        (StatusCode::BAD_GATEWAY, Code::Unavailable),
+    ] {
+        let (vendor, task) = test::serve(Router::new().route(
+            &format!("/client/v4/zones/{ZONE}"),
+            get(move || async move { (status, Json(json!({"success": false, "errors": []}))) }),
+        ))
+        .await;
+        let dns = provider(&vendor, &["address"]);
+        assert_eq!(
+            dns.delete_address(address_ref("spitzli-test"))
+                .await
+                .unwrap_err()
+                .code(),
+            expected
+        );
+        task.abort();
+        let _ = task.await;
+        assert_eq!(
+            dns.delete_address(address_ref("spitzli-test"))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Unavailable
+        );
+    }
+}
+
+#[tokio::test]
 async fn native_dns_deletes_only_its_own_record() {
     let fake = Fake::default();
     fake.records.lock().await.push(json!({
@@ -297,12 +328,29 @@ async fn native_dns_deletes_only_its_own_record() {
         "content": "192.0.2.1", "comment": "unrelated",
     }));
     let (mut rpc, _stop) = start(&fake, &["address"]).await;
-    for label in ["spitzli-other", "x", "Lch"] {
+    for label in ["spitzli-test", "x", "Lch"] {
         assert_eq!(
-            rpc.delete_address(address_ref(label))
+            rpc.ensure_address(address(label, "", false))
                 .await
                 .unwrap_err()
                 .code(),
+            Code::InvalidArgument
+        );
+        assert!(
+            !rpc.delete_address(address_ref(label))
+                .await
+                .unwrap()
+                .into_inner()
+                .removed
+        );
+    }
+    let mut invalid_id = address_ref("spitzli-test");
+    invalid_id.get_mut().installation_id.clear();
+    let mut missing_context = address_ref("spitzli-test");
+    missing_context.get_mut().context = None;
+    for invalid in [invalid_id, missing_context] {
+        assert_eq!(
+            rpc.delete_address(invalid).await.unwrap_err().code(),
             Code::InvalidArgument
         );
     }

@@ -204,12 +204,9 @@ impl Naming {
     }
 
     /// Customer address label; the resource prefix stays reserved.
-    pub(crate) fn host_label<'a>(&self, label: &'a str) -> Result<&'a str, Status> {
-        if !(3..=48).contains(&label.len()) || !dns_label(label) || label.starts_with(&self.prefix)
-        {
-            return Err(Status::invalid_argument("invalid host label"));
-        }
-        Ok(label)
+    pub(crate) fn host_label<'a>(&self, label: &'a str) -> Option<&'a str> {
+        ((3..=48).contains(&label.len()) && dns_label(label) && !label.starts_with(&self.prefix))
+            .then_some(label)
     }
 
     pub(crate) fn labels(&self, id: &str) -> serde_json::Value {
