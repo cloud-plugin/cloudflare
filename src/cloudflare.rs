@@ -121,9 +121,18 @@ impl Sdk {
         E: EndpointSpec<JsonResponse = T, ResponseType = ApiSuccess<T>> + Send + Sync,
         T: ApiResult,
     {
+        Ok(self.response(endpoint).await?.result)
+    }
+
+    async fn response<E, T>(&self, endpoint: &E) -> Result<ApiSuccess<T>, Status>
+    where
+        E: EndpointSpec<JsonResponse = T, ResponseType = ApiSuccess<T>> + Send + Sync,
+        T: ApiResult,
+    {
         let client = self.client().await?;
         match client.request(endpoint).await {
-            Ok(success) => Ok(success.result),
+            Ok(success) if success.errors.is_empty() => Ok(success),
+            Ok(_) => Err(Status::unavailable("upstream operation failed")),
             Err(ApiFailure::Error(status, _)) => Err(match status.as_u16() {
                 404 => Status::not_found("upstream resource missing"),
                 409 | 422 => Status::already_exists("upstream rejected a conflicting resource"),
@@ -203,6 +212,32 @@ impl<T: DeserializeOwned + Debug> EndpointSpec for Call<T> {
     fn body(&self) -> Option<RequestBody<'_>> {
         self.body.clone().map(RequestBody::Json)
     }
+}
+
+const PAGE_SIZE: u64 = 100;
+const MAX_PAGES: u64 = 1000;
+
+fn last_page(info: Option<&Value>, page: u64, count: usize) -> Result<bool, Status> {
+    let invalid = || Status::unavailable("invalid Cloudflare pagination");
+    let info = info.ok_or_else(invalid)?;
+    if let Some(current) = info.get("page")
+        && current.as_u64() != Some(page)
+    {
+        return Err(invalid());
+    }
+    let last = if let Some(total) = info.get("total_pages") {
+        page >= total.as_u64().ok_or_else(invalid)?
+    } else {
+        let size = info["per_page"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or_else(invalid)?;
+        (count as u64) < size
+    };
+    if !last && page >= MAX_PAGES {
+        return Err(Status::unavailable("Cloudflare pagination limit exceeded"));
+    }
+    Ok(last)
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {
@@ -442,22 +477,33 @@ impl Cloudflare {
     /// <prefix><id> or a customer label. Labels never take the reserved prefix,
     /// and records stay bound to the installation through their comment.
     fn record_name(&self, installation: &str, label: &str) -> Result<String, Status> {
+        self.address_name(installation, label)?
+            .ok_or_else(|| Status::invalid_argument("invalid host label"))
+    }
+
+    /// Only a rejected customer label is unaddressable. A bad installation
+    /// ID is an error even on deletion. Empty labels use the managed name.
+    fn address_name(&self, installation: &str, label: &str) -> Result<Option<String>, Status> {
         let default = self.naming.resource(installation)?;
-        if label.is_empty() {
-            return Ok(format!("{default}.{}", self.suffix));
-        }
-        Ok(format!(
-            "{}.{}",
-            self.naming.host_label(label)?,
-            self.suffix
-        ))
+        let host = if label.is_empty() {
+            &default
+        } else if let Some(host) = self.naming.host_label(label) {
+            host
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(format!("{host}.{}", self.suffix)))
     }
 
     /// A name below the installation's address, for example `_acme-challenge`.
     fn sub_name(&self, installation: &str, label: &str, name: &str) -> Result<String, Status> {
         let host = self.record_name(installation, label)?;
+        Self::below(&host, name)
+    }
+
+    fn below(host: &str, name: &str) -> Result<String, Status> {
         if name.is_empty() {
-            return Ok(host);
+            return Ok(host.to_owned());
         }
         let valid = name.split('.').all(|part| {
             (1..=63).contains(&part.len())
@@ -500,22 +546,41 @@ impl Cloudflare {
         format!("zones/{}/dns_records", self.zone)
     }
 
-    /// All records with this name; any record without our comment blocks the name.
-    async fn records_at(&self, name: &str, installation: &str) -> Result<Vec<Rec>, Status> {
+    /// Complete discovery before deleting anything, so writes cannot shift later pages.
+    /// Teardown uses the installation comment even when the current host is valid.
+    async fn records_at(&self, name: Option<&str>, installation: &str) -> Result<Vec<Rec>, Status> {
         let comment = self.naming.dns_comment(installation);
-        let records: Vec<Rec> = self
-            .sdk
-            .send(
-                Call::get(self.records_path()).query(&[("name.exact", name), ("per_page", "100")]),
-            )
-            .await?;
-        if records
-            .iter()
-            .any(|record| !record.owned_by(name, &comment))
-        {
-            return Err(Status::failed_precondition(
-                "DNS name belongs to a different resource",
-            ));
+        let filter = name.map_or(("comment.exact", comment.as_str()), |n| ("name.exact", n));
+        let mut records = Vec::new();
+        for page in 1u64.. {
+            let call = Call::<Vec<Rec>>::get(self.records_path()).query(&[
+                filter,
+                ("per_page", &PAGE_SIZE.to_string()),
+                ("page", &page.to_string()),
+            ]);
+            let reply = self.sdk.response(&call).await?;
+            let batch = reply.result.0;
+            let last = last_page(reply.result_info.as_ref(), page, batch.len())?;
+            for record in batch {
+                if let Some(name) = name {
+                    if !record.owned_by(name, &comment) {
+                        return Err(Status::failed_precondition(
+                            "DNS name belongs to a different resource",
+                        ));
+                    }
+                } else {
+                    if record.comment.as_deref() != Some(&comment) {
+                        continue;
+                    }
+                    if !valid_id(&record.id) {
+                        return Err(Status::unavailable("invalid Cloudflare record ID"));
+                    }
+                }
+                records.push(record);
+            }
+            if last {
+                break;
+            }
         }
         Ok(records)
     }
@@ -523,7 +588,7 @@ impl Cloudflare {
     /// Creates or updates the owned record of `want.kind` at `name`. Callers hold `write`.
     async fn upsert(&self, name: &str, installation: &str, want: &Want) -> Result<Rec, Status> {
         let comment = self.naming.dns_comment(installation);
-        let records = self.records_at(name, installation).await?;
+        let records = self.records_at(Some(name), installation).await?;
         if records
             .iter()
             .any(|record| (record.kind == "CNAME") != (want.kind == "CNAME"))
@@ -558,7 +623,7 @@ impl Cloudflare {
             )),
             // A lost receipt: accept the record if it landed.
             Err(error) => self
-                .records_at(name, installation)
+                .records_at(Some(name), installation)
                 .await?
                 .into_iter()
                 .find(|record| record.matches(want))
@@ -566,10 +631,10 @@ impl Cloudflare {
         }
     }
 
-    /// Deletes the owned records at `name` that `pick` selects. Callers hold `write`.
+    /// Deletes the owned records that `pick` selects. Callers hold `write`.
     async fn remove(
         &self,
-        name: &str,
+        name: Option<&str>,
         installation: &str,
         pick: impl Fn(&Rec) -> bool,
     ) -> Result<bool, Status> {
@@ -600,59 +665,70 @@ impl Cloudflare {
 
     /// Owned records at the installation's address and below.
     async fn owned_records(&self, installation: &str, label: &str) -> Result<Vec<Record>, Status> {
-        let host = self.record_name(installation, label)?;
-        let below = format!(".{host}");
-        let comment = self.naming.dns_comment(installation);
-        let mut owned = Vec::new();
-        // ponytail: 20 pages of 100 records; an installation never owns more.
-        for page in 1..=20u32 {
-            let page = page.to_string();
-            let records: Vec<Rec> = self
-                .sdk
-                .send(Call::get(self.records_path()).query(&[
-                    ("comment.exact", comment.as_str()),
-                    ("per_page", "100"),
-                    ("page", &page),
-                ]))
-                .await?;
-            let last = records.len() < 100;
-            owned.extend(
-                records
-                    .into_iter()
-                    .filter(|record| {
-                        record.owned_by(&record.name, &comment)
-                            && (record.name == host || record.name.ends_with(&below))
+        let host = self.address_name(installation, label)?;
+        let below = host.as_ref().map(|name| format!(".{name}"));
+        Ok(self
+            .records_at(None, installation)
+            .await?
+            .into_iter()
+            .filter(|record| {
+                host.as_ref()
+                    .zip(below.as_ref())
+                    .is_none_or(|(host, below)| {
+                        record.name == *host || record.name.ends_with(below)
                     })
-                    .map(Rec::into_wire),
-            );
+            })
+            .map(Rec::into_wire)
+            .collect())
+    }
+
+    async fn list_tunnels(
+        &self,
+        account: &str,
+        installation: &str,
+        name: Option<&str>,
+    ) -> Result<Vec<cfd_tunnel::Tunnel>, Status> {
+        use cfd_tunnel::list_tunnels::{ListTunnels, PaginationParams, Params};
+        let mut tunnels = Vec::new();
+        for page in 1u64.. {
+            let reply = self
+                .sdk
+                .response(&ListTunnels {
+                    account_identifier: account,
+                    params: Params {
+                        name: name.map(str::to_owned),
+                        is_deleted: Some(false),
+                        pagination_params: Some(PaginationParams {
+                            page,
+                            per_page: PAGE_SIZE,
+                        }),
+                        ..Default::default()
+                    },
+                })
+                .await?;
+            let last = last_page(reply.result_info.as_ref(), page, reply.result.len())?;
+            tunnels.extend(reply.result.into_iter().filter(|tunnel| {
+                tunnel.deleted_at.is_none()
+                    && match name {
+                        Some(name) => tunnel.name == name,
+                        // The prefix may have changed since creation.
+                        None => self.owns_tunnel(tunnel, installation),
+                    }
+            }));
             if last {
                 break;
             }
         }
-        Ok(owned)
+        Ok(tunnels)
     }
 
     async fn find_tunnel(
         &self,
         account: &str,
         installation: &str,
+        name: &str,
     ) -> Result<Option<cfd_tunnel::Tunnel>, Status> {
-        let name = self.naming.resource(installation)?;
-        let tunnels = self
-            .sdk
-            .request(&cfd_tunnel::list_tunnels::ListTunnels {
-                account_identifier: account,
-                params: cfd_tunnel::list_tunnels::Params {
-                    name: Some(name.clone()),
-                    is_deleted: Some(false),
-                    ..Default::default()
-                },
-            })
-            .await?;
-        let mut tunnels: Vec<_> = tunnels
-            .into_iter()
-            .filter(|tunnel| tunnel.name == name && tunnel.deleted_at.is_none())
-            .collect();
+        let mut tunnels = self.list_tunnels(account, installation, Some(name)).await?;
         if tunnels.len() > 1
             || tunnels
                 .iter()
@@ -729,7 +805,7 @@ impl Dns for Cloudflare {
         let aaaa = match &ipv6 {
             Some(want) => Some(self.upsert(&name, installation, want).await?),
             None => {
-                self.remove(&name, installation, |record| record.kind == "AAAA")
+                self.remove(Some(&name), installation, |record| record.kind == "AAAA")
                     .await?;
                 None
             }
@@ -750,12 +826,12 @@ impl Dns for Cloudflare {
     ) -> Result<Response<AddressRemoval>, Status> {
         self.features.require("address")?;
         let request = request.into_inner();
-        let name = self.record_name(&request.installation_id, &request.host_label)?;
+        Naming::validate_id(&request.installation_id)?;
         let request_id = correlation(request.context)?;
         self.account().await?;
         let _write = self.write.lock().await;
         let removed = self
-            .remove(&name, &request.installation_id, |record| {
+            .remove(None, &request.installation_id, |record| {
                 matches!(record.kind.as_str(), "A" | "AAAA")
             })
             .await?;
@@ -809,7 +885,16 @@ impl Dns for Cloudflare {
     ) -> Result<Response<RecordList>, Status> {
         self.features.require("records")?;
         let request = request.into_inner();
-        let name = self.sub_name(&request.installation_id, &request.host_label, &request.name)?;
+        let host = self.address_name(&request.installation_id, &request.host_label)?;
+        // A rejected label is only compared locally. It must not affect
+        // validation of the relative record name.
+        let name = match &host {
+            Some(host) => Self::below(host, &request.name)?,
+            None => {
+                let prefix = Self::below("", &request.name)?;
+                format!("{prefix}{}.{}", request.host_label, self.suffix)
+            }
+        };
         if !["A", "AAAA", "CNAME", "TXT", "MX", "CAA", "SRV"].contains(&request.r#type.as_str()) {
             return Err(invalid("unsupported record type"));
         }
@@ -817,9 +902,11 @@ impl Dns for Cloudflare {
         self.account().await?;
         let removed = {
             let _write = self.write.lock().await;
-            self.remove(&name, &request.installation_id, |record| {
-                record.kind == request.r#type
-            })
+            self.remove(
+                host.is_some().then_some(name.as_str()),
+                &request.installation_id,
+                |record| record.name == name && record.kind == request.r#type,
+            )
             .await?
         };
         tracing::info!(%request_id, installation = %request.installation_id, kind = %request.r#type, removed, "Cloudflare record deletion requested");
@@ -842,7 +929,10 @@ impl Dns for Cloudflare {
         let request_id = correlation(request.context)?;
         let account = self.account().await?;
         let _write = self.write.lock().await;
-        let tunnel = match self.find_tunnel(&account, installation).await? {
+        let tunnel = match self
+            .find_tunnel(&account, installation, &tunnel_name)
+            .await?
+        {
             Some(tunnel) => tunnel,
             None => {
                 let mut secret = vec![0; 32];
@@ -873,7 +963,7 @@ impl Dns for Cloudflare {
                         ));
                     }
                     Err(error) => self
-                        .find_tunnel(&account, installation)
+                        .find_tunnel(&account, installation, &tunnel_name)
                         .await?
                         .ok_or(error)?,
                 }
@@ -926,17 +1016,18 @@ impl Dns for Cloudflare {
         self.features.require("tunnel")?;
         let request = request.into_inner();
         let installation = &request.installation_id;
-        let host = self.record_name(installation, &request.host_label)?;
+        Naming::validate_id(installation)?;
         let request_id = correlation(request.context)?;
         let account = self.account().await?;
         let _write = self.write.lock().await;
-        let tunnel = self.find_tunnel(&account, installation).await?;
+        let tunnels = self.list_tunnels(&account, installation, None).await?;
         let mut removed = self
-            .remove(&host, installation, |record| {
+            .remove(None, installation, |record| {
                 record.kind == "CNAME" && record.content.ends_with(".cfargotunnel.com")
             })
             .await?;
-        if let Some(tunnel) = tunnel {
+        let mut failure = None;
+        for tunnel in &tunnels {
             let id = tunnel.id.to_string();
             let deleted = self
                 .sdk
@@ -946,8 +1037,15 @@ impl Dns for Cloudflare {
                     params: cfd_tunnel::delete_tunnel::Params { cascade: true },
                 })
                 .await;
-            if self.find_tunnel(&account, installation).await?.is_some() {
-                return Err(deleted.err().unwrap_or_else(|| {
+            failure = failure.or(deleted.err());
+        }
+        if !tunnels.is_empty() {
+            if !self
+                .list_tunnels(&account, installation, None)
+                .await?
+                .is_empty()
+            {
+                return Err(failure.unwrap_or_else(|| {
                     Status::unavailable("Cloudflare tunnel deletion requires reconciliation")
                 }));
             }

@@ -195,21 +195,23 @@ impl Naming {
         Ok(())
     }
 
-    /// Provider-side name of an instance's resources.
-    pub(crate) fn resource(&self, id: &str) -> Result<String, Status> {
+    pub(crate) fn validate_id(id: &str) -> Result<(), Status> {
         if !(16..=44).contains(&id.len()) || !dns_label(id) {
             return Err(Status::invalid_argument("invalid installation ID"));
         }
+        Ok(())
+    }
+
+    /// Provider-side name of an instance's resources.
+    pub(crate) fn resource(&self, id: &str) -> Result<String, Status> {
+        Self::validate_id(id)?;
         Ok(format!("{}{id}", self.prefix))
     }
 
     /// Customer address label; the resource prefix stays reserved.
-    pub(crate) fn host_label<'a>(&self, label: &'a str) -> Result<&'a str, Status> {
-        if !(3..=48).contains(&label.len()) || !dns_label(label) || label.starts_with(&self.prefix)
-        {
-            return Err(Status::invalid_argument("invalid host label"));
-        }
-        Ok(label)
+    pub(crate) fn host_label<'a>(&self, label: &'a str) -> Option<&'a str> {
+        ((3..=48).contains(&label.len()) && dns_label(label) && !label.starts_with(&self.prefix))
+            .then_some(label)
     }
 
     pub(crate) fn labels(&self, id: &str) -> serde_json::Value {

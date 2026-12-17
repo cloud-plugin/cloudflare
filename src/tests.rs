@@ -103,7 +103,7 @@ fn ownership_requires_this_installation_and_instance() {
     assert!(!naming.owns(&ours("core-staging", ID), ID));
     assert!(!naming.owns(&ours("core-test", "other-instance-0000"), ID));
     assert_eq!(naming.resource(ID).unwrap(), format!("spitzli-{ID}"));
-    assert!(naming.host_label("spitzli-shop").is_err());
+    assert!(naming.host_label("spitzli-shop").is_none());
     assert!(naming.validate().is_ok());
     assert!(
         crate::Naming {

@@ -7,7 +7,7 @@ use axum::{
     Json, Router,
     extract::{Path, Query, State},
     http::StatusCode,
-    response::IntoResponse,
+    response::{IntoResponse, Response as HttpResponse},
     routing::{get, patch, put},
 };
 use tokio::sync::Mutex;
@@ -36,11 +36,65 @@ struct Fake {
     created: Arc<AtomicUsize>,
     /// Drops the receipt of the first tunnel creation.
     lose_receipt: bool,
+    lookup_failure: Option<(usize, Failure)>,
+    tunnel_failure: Option<(usize, Failure)>,
+    fail_after_delete: bool,
+    per_page_only: bool,
+    suffix: Option<&'static str>,
+    ignore_comment_filter: bool,
 }
 
 type Params = Query<HashMap<String, String>>;
 
-async fn list_records(State(fake): State<Fake>, Query(query): Params) -> Json<Value> {
+#[derive(Clone, Copy)]
+enum Failure {
+    Http(StatusCode),
+    Transport,
+    MissingInfo,
+    ApiErrors,
+}
+
+fn page_reply(
+    found: &[Value],
+    page: usize,
+    failure: Option<(usize, Failure)>,
+    per_page_only: bool,
+) -> HttpResponse {
+    let mut reply = ok(json!(
+        found.iter().skip(page - 1).take(1).collect::<Vec<_>>()
+    ));
+    if let Some((_, failure)) = failure.filter(|(failed, _)| *failed == page) {
+        match failure {
+            Failure::Http(status) => {
+                return (status, Json(json!({"success": false, "errors": []}))).into_response();
+            }
+            Failure::Transport => {
+                let broken = futures_util::stream::once(async {
+                    Err::<axum::body::Bytes, _>(std::io::Error::from(
+                        std::io::ErrorKind::ConnectionReset,
+                    ))
+                });
+                return axum::body::Body::from_stream(broken).into_response();
+            }
+            Failure::MissingInfo => return reply.into_response(),
+            Failure::ApiErrors => reply.0["errors"] = json!([{"code": 1000, "message": "failed"}]),
+        }
+    }
+    reply.0["result_info"] = json!({"page": page, "per_page": 1});
+    if !per_page_only {
+        reply.0["result_info"]["total_pages"] = json!(found.len());
+    }
+    reply.into_response()
+}
+
+async fn list_records(State(fake): State<Fake>, Query(query): Params) -> HttpResponse {
+    let page: usize = query["page"].parse().unwrap();
+    if !query.contains_key("name.exact") {
+        assert_eq!(query["comment.exact"], test::naming().dns_comment(ID));
+    }
+    if fake.fail_after_delete && fake.deletes.load(Ordering::SeqCst) > 0 {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
     let records = fake.records.lock().await;
     let found: Vec<_> = records
         .iter()
@@ -50,13 +104,14 @@ async fn list_records(State(fake): State<Fake>, Query(query): Params) -> Json<Va
                 .is_none_or(|name| record["name"] == **name)
         })
         .filter(|record| {
-            query
-                .get("comment.exact")
-                .is_none_or(|comment| record["comment"] == **comment)
+            fake.ignore_comment_filter
+                || query
+                    .get("comment.exact")
+                    .is_none_or(|comment| record["comment"] == **comment)
         })
         .cloned()
         .collect();
-    ok(json!(found))
+    page_reply(&found, page, fake.lookup_failure, fake.per_page_only)
 }
 
 async fn create_record(State(fake): State<Fake>, Json(mut body): Json<Value>) -> Json<Value> {
@@ -91,7 +146,7 @@ async fn delete_record(State(fake): State<Fake>, Path(id): Path<String>) -> Json
     ok(json!({"id": id}))
 }
 
-async fn list_tunnels(State(fake): State<Fake>, Query(query): Params) -> Json<Value> {
+async fn list_tunnels(State(fake): State<Fake>, Query(query): Params) -> HttpResponse {
     let tunnels = fake.tunnels.lock().await;
     let found: Vec<_> = tunnels
         .iter()
@@ -102,7 +157,12 @@ async fn list_tunnels(State(fake): State<Fake>, Query(query): Params) -> Json<Va
         })
         .cloned()
         .collect();
-    ok(json!(found))
+    page_reply(
+        &found,
+        query["page"].parse().unwrap(),
+        fake.tunnel_failure,
+        fake.per_page_only,
+    )
 }
 
 fn tunnel(name: &str, metadata: Value, count: usize) -> Value {
@@ -156,6 +216,14 @@ pub(crate) fn zone() -> Value {
 }
 
 async fn start(fake: &Fake, features: &[&str]) -> (DnsClient<Channel>, impl Drop) {
+    start_with_prefix(fake, features, "spitzli-").await
+}
+
+async fn start_with_prefix(
+    fake: &Fake,
+    features: &[&str],
+    prefix: &str,
+) -> (DnsClient<Channel>, impl Drop) {
     let zone_root = format!("/client/v4/zones/{ZONE}");
     let tunnels = format!("/client/v4/accounts/{ACCOUNT}/cfd_tunnel");
     let router = Router::new()
@@ -188,7 +256,11 @@ async fn start(fake: &Fake, features: &[&str]) -> (DnsClient<Channel>, impl Drop
         )
         .with_state(fake.clone());
     let (vendor, vendor_task) = test::serve(router).await;
-    let provider = provider(&vendor, features);
+    let mut provider = provider(&vendor, features);
+    if let Some(suffix) = fake.suffix {
+        provider.suffix = suffix.into();
+    }
+    Arc::make_mut(&mut provider.naming).prefix = prefix.into();
     let (channel, _, stop) =
         test::native(move |server| server.add_service(DnsServer::new(provider))).await;
     struct Stop(
@@ -290,6 +362,37 @@ async fn native_dns_rejects_foreign_records_and_replays_its_own_create() {
 }
 
 #[tokio::test]
+async fn invalid_host_cannot_mask_account_failures() {
+    for (status, expected) in [
+        (StatusCode::FORBIDDEN, Code::PermissionDenied),
+        (StatusCode::BAD_GATEWAY, Code::Unavailable),
+    ] {
+        let (vendor, task) = test::serve(Router::new().route(
+            &format!("/client/v4/zones/{ZONE}"),
+            get(move || async move { (status, Json(json!({"success": false, "errors": []}))) }),
+        ))
+        .await;
+        let dns = provider(&vendor, &["address"]);
+        assert_eq!(
+            dns.delete_address(address_ref("spitzli-test"))
+                .await
+                .unwrap_err()
+                .code(),
+            expected
+        );
+        task.abort();
+        let _ = task.await;
+        assert_eq!(
+            dns.delete_address(address_ref("spitzli-test"))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Unavailable
+        );
+    }
+}
+
+#[tokio::test]
 async fn native_dns_deletes_only_its_own_record() {
     let fake = Fake::default();
     fake.records.lock().await.push(json!({
@@ -297,21 +400,38 @@ async fn native_dns_deletes_only_its_own_record() {
         "content": "192.0.2.1", "comment": "unrelated",
     }));
     let (mut rpc, _stop) = start(&fake, &["address"]).await;
-    for label in ["spitzli-other", "x", "Lch"] {
+    for label in ["spitzli-test", "x", "Lch"] {
         assert_eq!(
-            rpc.delete_address(address_ref(label))
+            rpc.ensure_address(address(label, "", false))
                 .await
                 .unwrap_err()
                 .code(),
             Code::InvalidArgument
         );
+        assert!(
+            !rpc.delete_address(address_ref(label))
+                .await
+                .unwrap()
+                .into_inner()
+                .removed
+        );
     }
-    assert_eq!(
-        rpc.delete_address(address_ref("lch-cloud"))
+    let mut invalid_id = address_ref("spitzli-test");
+    invalid_id.get_mut().installation_id.clear();
+    let mut missing_context = address_ref("spitzli-test");
+    missing_context.get_mut().context = None;
+    for invalid in [invalid_id, missing_context] {
+        assert_eq!(
+            rpc.delete_address(invalid).await.unwrap_err().code(),
+            Code::InvalidArgument
+        );
+    }
+    assert!(
+        !rpc.delete_address(address_ref("lch-cloud"))
             .await
-            .unwrap_err()
-            .code(),
-        Code::FailedPrecondition
+            .unwrap()
+            .into_inner()
+            .removed
     );
     assert_eq!(fake.deletes.load(Ordering::SeqCst), 0);
     fake.records.lock().await[0]["comment"] = json!(test::naming().dns_comment(ID));
@@ -582,12 +702,12 @@ async fn foreign_tunnels_are_never_reused_or_deleted() {
             .code(),
         Code::FailedPrecondition
     );
-    assert_eq!(
-        rpc.delete_tunnel(tunnel_request())
+    assert!(
+        !rpc.delete_tunnel(tunnel_request())
             .await
-            .unwrap_err()
-            .code(),
-        Code::FailedPrecondition
+            .unwrap()
+            .into_inner()
+            .removed
     );
     let mut bad = tunnel_request();
     bad.get_mut().service = "http://user:pw@localhost/path".into();
@@ -600,4 +720,261 @@ async fn foreign_tunnels_are_never_reused_or_deleted() {
         fake.created.load(Ordering::SeqCst) + fake.deletes.load(Ordering::SeqCst),
         0
     );
+}
+
+#[tokio::test]
+async fn changed_prefix_deletes_only_owned_addresses_across_pages() {
+    let fake = Fake {
+        ignore_comment_filter: true,
+        ..Default::default()
+    };
+    let (mut original, _old) = start(&fake, &["address", "records"]).await;
+    original
+        .ensure_address(address("lch-cloud", "2001:db8::1", false))
+        .await
+        .unwrap();
+    original
+        .ensure_record(test::request(record("mail", "TXT", "keep")))
+        .await
+        .unwrap();
+    let foreign = json!({"id":"b".repeat(32), "name":"lch-cloud.fixture.invalid", "type":"A", "comment":"other"});
+    fake.records.lock().await.insert(0, foreign.clone());
+    let (mut rpc, _stop) = start_with_prefix(&fake, &["address", "records"], "lch-").await;
+    assert_eq!(
+        rpc.ensure_address(address("lch-cloud", "", false))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    for expected in [true, false] {
+        assert_eq!(
+            rpc.delete_address(address_ref("lch-cloud"))
+                .await
+                .unwrap()
+                .into_inner()
+                .removed,
+            expected
+        );
+    }
+    assert_eq!(fake.deletes.load(Ordering::SeqCst), 2);
+    let records = rpc
+        .list_records(address_ref("lch-cloud"))
+        .await
+        .unwrap()
+        .into_inner()
+        .records;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].r#type, "TXT");
+    let txt = || test::request(record("mail", "TXT", ""));
+    assert_eq!(
+        rpc.ensure_record(txt()).await.unwrap_err().code(),
+        Code::InvalidArgument
+    );
+    assert!(
+        rpc.delete_record(txt())
+            .await
+            .unwrap()
+            .into_inner()
+            .records
+            .is_empty()
+    );
+    assert_eq!(*fake.records.lock().await, [foreign]);
+}
+
+#[tokio::test]
+async fn failed_owner_lookup_blocks_deletion_before_writes() {
+    for (failure, expected) in failures() {
+        let fake = Fake {
+            lookup_failure: Some((2, failure)),
+            ..Default::default()
+        };
+        for (i, kind) in ["A", "AAAA"].into_iter().enumerate() {
+            fake.records.lock().await.push(json!({"id":format!("{i:032x}"),"name":"spitzli-shop.fixture.invalid","type":kind,"comment":test::naming().dns_comment(ID)}));
+        }
+        let (mut rpc, _stop) = start(&fake, &["address"]).await;
+        assert_eq!(
+            rpc.delete_address(address_ref("spitzli-shop"))
+                .await
+                .unwrap_err()
+                .code(),
+            expected
+        );
+        assert_eq!(fake.deletes.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn changed_prefix_finds_owned_tunnel_and_route_by_markers() {
+    let fake = Fake::default();
+    let (mut original, _old) = start(&fake, &["tunnel"]).await;
+    original.ensure_tunnel(tunnel_request()).await.unwrap();
+    let foreign = tunnel(&format!("lch-{ID}"), json!({}), 123);
+    fake.tunnels.lock().await.push(foreign.clone());
+    let (mut rpc, _stop) = start_with_prefix(&fake, &["tunnel"], "lch-").await;
+    assert_eq!(
+        rpc.ensure_tunnel(tunnel_request())
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    for expected in [true, false] {
+        assert_eq!(
+            rpc.delete_tunnel(tunnel_request())
+                .await
+                .unwrap()
+                .into_inner()
+                .removed,
+            expected
+        );
+    }
+    assert!(fake.records.lock().await.is_empty());
+    assert_eq!(*fake.tunnels.lock().await, [foreign]);
+}
+
+fn failures() -> [(Failure, Code); 6] {
+    [
+        (Failure::Http(StatusCode::FORBIDDEN), Code::PermissionDenied),
+        (
+            Failure::Http(StatusCode::TOO_MANY_REQUESTS),
+            Code::Unavailable,
+        ),
+        (Failure::Http(StatusCode::BAD_GATEWAY), Code::Unavailable),
+        (Failure::Transport, Code::Unavailable),
+        (Failure::MissingInfo, Code::Unavailable),
+        (Failure::ApiErrors, Code::Unavailable),
+    ]
+}
+
+#[test]
+fn pagination_requires_evidence_of_completion_at_limit() {
+    assert!(last_page(Some(&json!({"total_pages": MAX_PAGES})), MAX_PAGES, 1).unwrap());
+    assert_eq!(
+        last_page(Some(&json!({"per_page": 1})), MAX_PAGES, 1)
+            .unwrap_err()
+            .code(),
+        Code::Unavailable
+    );
+    assert_eq!(
+        last_page(Some(&json!({})), 1, 0).unwrap_err().code(),
+        Code::Unavailable
+    );
+}
+
+#[tokio::test]
+async fn valid_label_with_new_suffix_ignores_foreign_records_at_both_names() {
+    let fake = Fake {
+        ignore_comment_filter: true,
+        per_page_only: true,
+        ..Default::default()
+    };
+    let (mut original, _old) = start(&fake, &["address"]).await;
+    original
+        .ensure_address(address("lch-cloud", "", false))
+        .await
+        .unwrap();
+    let foreign = json!({"id":"b".repeat(32), "name":"lch-cloud.fixture.invalid", "type":"A", "comment":test::naming().dns_comment("another-instance")});
+    let current = json!({"id":"d".repeat(32), "name":"lch-cloud.new.fixture.invalid", "type":"AAAA", "comment":"foreign"});
+    fake.records
+        .lock()
+        .await
+        .extend([foreign.clone(), current.clone()]);
+    let changed = Fake {
+        suffix: Some("new.fixture.invalid"),
+        ..fake.clone()
+    };
+    let (mut rpc, _stop) = start(&changed, &["address"]).await;
+    assert!(
+        rpc.delete_address(address_ref("lch-cloud"))
+            .await
+            .unwrap()
+            .into_inner()
+            .removed
+    );
+    assert_eq!(*fake.records.lock().await, [foreign, current]);
+}
+
+#[tokio::test]
+async fn valid_label_finds_all_owned_tunnels_and_old_route_on_later_pages() {
+    let fake = Fake {
+        per_page_only: true,
+        ignore_comment_filter: true,
+        ..Default::default()
+    };
+    let (mut original, _old) = start(&fake, &["tunnel"]).await;
+    original.ensure_tunnel(tunnel_request()).await.unwrap();
+    let foreign = tunnel(
+        &format!("new-{ID}"),
+        test::naming().labels("another-instance"),
+        9,
+    );
+    fake.tunnels.lock().await.insert(0, foreign.clone());
+    fake.tunnels
+        .lock()
+        .await
+        .push(tunnel("older", test::naming().labels(ID), 10));
+    let route = json!({"id":"b".repeat(32),"name":"lch-cloud.fixture.invalid","type":"CNAME","content":"other.cfargotunnel.com","comment":test::naming().dns_comment("another-instance")});
+    fake.records.lock().await.push(route.clone());
+    let changed = Fake {
+        suffix: Some("new.fixture.invalid"),
+        ..fake.clone()
+    };
+    let (mut rpc, _stop) = start_with_prefix(&changed, &["tunnel"], "new-").await;
+    assert!(
+        rpc.delete_tunnel(tunnel_request())
+            .await
+            .unwrap()
+            .into_inner()
+            .removed
+    );
+    assert_eq!(*fake.tunnels.lock().await, [foreign]);
+    assert_eq!(*fake.records.lock().await, [route]);
+}
+
+#[tokio::test]
+async fn failed_tunnel_or_route_lookup_blocks_deletion_before_writes() {
+    for (failure, expected) in failures() {
+        for tunnels in [true, false] {
+            let fake = Fake {
+                tunnel_failure: tunnels.then_some((2, failure)),
+                lookup_failure: (!tunnels).then_some((1, failure)),
+                ..Default::default()
+            };
+            fake.tunnels.lock().await.extend([
+                tunnel("old", test::naming().labels(ID), 1),
+                tunnel("foreign", json!({}), 2),
+            ]);
+            fake.records.lock().await.push(json!({"id":"a".repeat(32),"name":"old.fixture.invalid","type":"CNAME","content":"old.cfargotunnel.com","comment":test::naming().dns_comment(ID)}));
+            let (mut rpc, _stop) = start(&fake, &["tunnel"]).await;
+            assert_eq!(
+                rpc.delete_tunnel(tunnel_request())
+                    .await
+                    .unwrap_err()
+                    .code(),
+                expected
+            );
+            assert_eq!(fake.deletes.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_control_listing_cannot_confirm_address_deletion() {
+    let fake = Fake {
+        fail_after_delete: true,
+        ..Default::default()
+    };
+    let (mut rpc, _stop) = start(&fake, &["address"]).await;
+    rpc.ensure_address(address("lch-cloud", "", false))
+        .await
+        .unwrap();
+    assert_eq!(
+        rpc.delete_address(address_ref("lch-cloud"))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Unavailable
+    );
+    assert_eq!(fake.deletes.load(Ordering::SeqCst), 1);
 }
