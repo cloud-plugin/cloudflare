@@ -239,6 +239,7 @@ dependencies = [
  "anyhow",
  "axum",
  "cloudflare",
+ "futures-util",
  "plugin-server",
  "reqwest 0.13.5",
  "ring",

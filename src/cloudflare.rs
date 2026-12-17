@@ -215,23 +215,29 @@ impl<T: DeserializeOwned + Debug> EndpointSpec for Call<T> {
 }
 
 const PAGE_SIZE: u64 = 100;
+const MAX_PAGES: u64 = 1000;
 
 fn last_page(info: Option<&Value>, page: u64, count: usize) -> Result<bool, Status> {
     let invalid = || Status::unavailable("invalid Cloudflare pagination");
-    if let Some(info) = info {
-        if let Some(current) = info.get("page")
-            && current.as_u64() != Some(page)
-        {
-            return Err(invalid());
-        }
-        if let Some(total) = info.get("total_pages") {
-            return Ok(page >= total.as_u64().ok_or_else(invalid)?);
-        }
-        if let Some(size) = info.get("per_page") {
-            return Ok((count as u64) < size.as_u64().filter(|n| *n > 0).ok_or_else(invalid)?);
-        }
+    let info = info.ok_or_else(invalid)?;
+    if let Some(current) = info.get("page")
+        && current.as_u64() != Some(page)
+    {
+        return Err(invalid());
     }
-    Ok((count as u64) < PAGE_SIZE)
+    let last = if let Some(total) = info.get("total_pages") {
+        page >= total.as_u64().ok_or_else(invalid)?
+    } else {
+        let size = info["per_page"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or_else(invalid)?;
+        (count as u64) < size
+    };
+    if !last && page >= MAX_PAGES {
+        return Err(Status::unavailable("Cloudflare pagination limit exceeded"));
+    }
+    Ok(last)
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {
@@ -541,7 +547,7 @@ impl Cloudflare {
     }
 
     /// Complete discovery before deleting anything, so writes cannot shift later pages.
-    /// Without a usable host, only the installation comment can identify candidates.
+    /// Teardown uses the installation comment even when the current host is valid.
     async fn records_at(&self, name: Option<&str>, installation: &str) -> Result<Vec<Rec>, Status> {
         let comment = self.naming.dns_comment(installation);
         let filter = name.map_or(("comment.exact", comment.as_str()), |n| ("name.exact", n));
@@ -676,12 +682,12 @@ impl Cloudflare {
             .collect())
     }
 
-    async fn find_tunnel(
+    async fn list_tunnels(
         &self,
         account: &str,
         installation: &str,
         name: Option<&str>,
-    ) -> Result<Option<cfd_tunnel::Tunnel>, Status> {
+    ) -> Result<Vec<cfd_tunnel::Tunnel>, Status> {
         use cfd_tunnel::list_tunnels::{ListTunnels, PaginationParams, Params};
         let mut tunnels = Vec::new();
         for page in 1u64.. {
@@ -713,6 +719,16 @@ impl Cloudflare {
                 break;
             }
         }
+        Ok(tunnels)
+    }
+
+    async fn find_tunnel(
+        &self,
+        account: &str,
+        installation: &str,
+        name: &str,
+    ) -> Result<Option<cfd_tunnel::Tunnel>, Status> {
+        let mut tunnels = self.list_tunnels(account, installation, Some(name)).await?;
         if tunnels.len() > 1
             || tunnels
                 .iter()
@@ -810,12 +826,12 @@ impl Dns for Cloudflare {
     ) -> Result<Response<AddressRemoval>, Status> {
         self.features.require("address")?;
         let request = request.into_inner();
-        let name = self.address_name(&request.installation_id, &request.host_label)?;
+        Naming::validate_id(&request.installation_id)?;
         let request_id = correlation(request.context)?;
         self.account().await?;
         let _write = self.write.lock().await;
         let removed = self
-            .remove(name.as_deref(), &request.installation_id, |record| {
+            .remove(None, &request.installation_id, |record| {
                 matches!(record.kind.as_str(), "A" | "AAAA")
             })
             .await?;
@@ -914,7 +930,7 @@ impl Dns for Cloudflare {
         let account = self.account().await?;
         let _write = self.write.lock().await;
         let tunnel = match self
-            .find_tunnel(&account, installation, Some(&tunnel_name))
+            .find_tunnel(&account, installation, &tunnel_name)
             .await?
         {
             Some(tunnel) => tunnel,
@@ -947,7 +963,7 @@ impl Dns for Cloudflare {
                         ));
                     }
                     Err(error) => self
-                        .find_tunnel(&account, installation, Some(&tunnel_name))
+                        .find_tunnel(&account, installation, &tunnel_name)
                         .await?
                         .ok_or(error)?,
                 }
@@ -1000,23 +1016,18 @@ impl Dns for Cloudflare {
         self.features.require("tunnel")?;
         let request = request.into_inner();
         let installation = &request.installation_id;
-        let host = self.address_name(installation, &request.host_label)?;
-        let name = host
-            .as_ref()
-            .map(|_| self.naming.resource(installation))
-            .transpose()?;
+        Naming::validate_id(installation)?;
         let request_id = correlation(request.context)?;
         let account = self.account().await?;
         let _write = self.write.lock().await;
-        let tunnel = self
-            .find_tunnel(&account, installation, name.as_deref())
-            .await?;
+        let tunnels = self.list_tunnels(&account, installation, None).await?;
         let mut removed = self
-            .remove(host.as_deref(), installation, |record| {
+            .remove(None, installation, |record| {
                 record.kind == "CNAME" && record.content.ends_with(".cfargotunnel.com")
             })
             .await?;
-        if let Some(tunnel) = tunnel {
+        let mut failure = None;
+        for tunnel in &tunnels {
             let id = tunnel.id.to_string();
             let deleted = self
                 .sdk
@@ -1026,12 +1037,15 @@ impl Dns for Cloudflare {
                     params: cfd_tunnel::delete_tunnel::Params { cascade: true },
                 })
                 .await;
-            if self
-                .find_tunnel(&account, installation, name.as_deref())
+            failure = failure.or(deleted.err());
+        }
+        if !tunnels.is_empty() {
+            if !self
+                .list_tunnels(&account, installation, None)
                 .await?
-                .is_some()
+                .is_empty()
             {
-                return Err(deleted.err().unwrap_or_else(|| {
+                return Err(failure.unwrap_or_else(|| {
                     Status::unavailable("Cloudflare tunnel deletion requires reconciliation")
                 }));
             }
