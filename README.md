@@ -48,8 +48,16 @@ features: [address, records]
 
 The provider pins the zone and the base hostname. Every record carries the
 comment `spitzli:<owner>:<instance>`; a record is only updated, listed or
-deleted with exactly that comment, and any foreign record with the same name
-blocks the name. Record names stay at or below the instance address.
+deleted with exactly that comment. A foreign record blocks operations that
+look up the name directly.
+
+If a customer label no longer passes validation, creation still fails.
+Cleanup searches every page of the configured zone by exact comment and
+leaves foreign records untouched. `DeleteAddress` removes all matching A
+and AAAA records. `DeleteRecord` still matches the requested name and type.
+`DeleteTunnel` checks the owner and instance in tunnel metadata independently
+of the current prefix and removes owned tunnel CNAMEs. Lookup failures block
+cleanup.
 
 | Feature | Default | RPCs | Notes |
 | --- | --- | --- | --- |
