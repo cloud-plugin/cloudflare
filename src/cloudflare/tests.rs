@@ -978,3 +978,146 @@ async fn failed_control_listing_cannot_confirm_address_deletion() {
     );
     assert_eq!(fake.deletes.load(Ordering::SeqCst), 1);
 }
+
+fn live_document() -> Value {
+    json!({"revision":0,"zone":ZONE,"suffix":"fixture.invalid","features":["address"],"token":null})
+}
+
+fn publish(path: &std::path::Path, document: &Value) {
+    use std::io::Write;
+    let mut pending = tempfile::NamedTempFile::new_in(path.parent().unwrap()).unwrap();
+    pending
+        .write_all(&serde_json::to_vec(document).unwrap())
+        .unwrap();
+    pending.persist(path).unwrap();
+}
+
+#[tokio::test]
+async fn live_settings_rotate_on_rpc_and_status_with_deployment_fallback() {
+    const OTHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let router = Router::new().route(
+        "/client/v4/zones/{id}",
+        get(
+            |Path(id): Path<String>, headers: axum::http::HeaderMap| async move {
+                let auth = headers["authorization"].to_str().unwrap();
+                if !matches!(
+                    (id.as_str(), auth),
+                    (ZONE, "Bearer deployment-fixture") | (OTHER, "Bearer rotated-fixture")
+                ) {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                let mut result = zone();
+                result["id"] = json!(id);
+                if id == OTHER {
+                    result["name"] = json!("second.invalid");
+                }
+                ok(result).into_response()
+            },
+        ),
+    );
+    let (vendor, task) = test::serve(router).await;
+    let dir = tempfile::tempdir().unwrap();
+    let credential = dir.path().join("credential");
+    std::fs::write(&credential, "deployment-fixture").unwrap();
+    let mut base = provider(&vendor, &["records"]);
+    base.sdk.token = Token::File(TokenFile::open(&credential).unwrap());
+    let path = dir.path().join("runtime.json");
+    let provider = LiveDns::new(base, Some(&path)).unwrap();
+    let probe = provider.clone();
+    let (channel, _, stop) =
+        test::native(move |server| server.add_service(DnsServer::new(provider))).await;
+    let mut client = DnsClient::new(channel);
+    assert!(!probe.reachable().await);
+    assert_eq!(
+        client
+            .inspect(test::request(InspectRequest::default()))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Unavailable
+    );
+
+    publish(&path, &live_document());
+    assert!(probe.reachable().await);
+    let status = client
+        .inspect(test::request(InspectRequest::default()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(status.reachable);
+    assert_eq!(status.features, ["address"]);
+    let mut next = json!({"revision":1,"zone":OTHER,"suffix":"sub.second.invalid","features":["address","proxy"],"token":"rotated-fixture"});
+    publish(&path, &next);
+    let status = client
+        .inspect(test::request(InspectRequest::default()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(status.reachable);
+    assert_eq!(status.features, ["address", "proxy"]);
+    assert!(probe.reachable().await);
+
+    next["suffix"] = json!("not-second.invalid");
+    publish(&path, &next);
+    assert!(!probe.reachable().await);
+    next["suffix"] = json!("second.invalid");
+    next["token"] = Value::Null;
+    publish(&path, &next);
+    assert!(!probe.reachable().await);
+    publish(&path, &live_document());
+    assert!(probe.reachable().await);
+    let _ = stop.send(());
+    task.abort();
+}
+
+#[tokio::test]
+async fn malformed_or_unsafe_live_config_fails_closed_without_echoing_input() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let fake = Url::parse("http://127.0.0.1:1/").unwrap();
+    let provider = LiveDns::new(provider(&fake, &[]), Some(&path)).unwrap();
+    let reject = || async {
+        let error = provider
+            .inspect(test::request(InspectRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::Unavailable);
+        assert_eq!(error.message(), "Cloudflare live settings unavailable");
+        assert!(!probe_message_is_sensitive(&error));
+    };
+    fn probe_message_is_sensitive(error: &Status) -> bool {
+        format!("{error:?}").contains("secret-fixture")
+    }
+    for (field, bad) in [
+        ("suffix", json!("bad..test")),
+        ("zone", json!("bad")),
+        ("revision", json!(-1)),
+        ("revision", json!(9_007_199_254_740_992u64)),
+        ("token", json!("")),
+        ("token", json!("secret-fixture\n")),
+        ("token", json!("x".repeat(4097))),
+        ("features", json!(["address", "address"])),
+        ("features", json!(["records"])),
+        ("features", json!(["address", "secret-fixture"])),
+        ("token_file", json!("/secret-fixture")),
+        ("naming", json!({})),
+    ] {
+        let mut doc = live_document();
+        doc[field] = bad;
+        publish(&path, &doc);
+        reject().await;
+    }
+    let mut doc = live_document();
+    doc.as_object_mut().unwrap().remove("token");
+    publish(&path, &doc);
+    reject().await;
+    publish(&path, &live_document());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    reject().await;
+    let other = dir.path().join("other");
+    publish(&other, &live_document());
+    std::fs::remove_file(&path).unwrap();
+    symlink(other, &path).unwrap();
+    reject().await;
+}

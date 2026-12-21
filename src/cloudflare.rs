@@ -34,6 +34,9 @@ use wire::dns::{
 
 use crate::{Features, Naming, TokenFile, Transport, correlation, dns_label};
 
+mod live;
+pub use live::LiveDns;
+
 /// Production endpoint of the Cloudflare v4 API.
 pub(crate) const API: &str = "https://api.cloudflare.com/client/v4/";
 
@@ -54,8 +57,7 @@ type Cached = (String, Arc<Client>);
 #[derive(Clone)]
 enum Token {
     File(TokenFile),
-    #[cfg(test)]
-    Fixture(String),
+    Fixed(String),
 }
 
 impl Sdk {
@@ -71,7 +73,7 @@ impl Sdk {
     #[cfg(test)]
     pub(crate) fn fixture(base: &url::Url, jurisdiction: Option<&'static str>) -> Self {
         let base = base.join("client/v4/").unwrap().to_string();
-        Self::with(base, Token::Fixture("fixture".into()), jurisdiction)
+        Self::with(base, Token::Fixed("fixture".into()), jurisdiction)
     }
 
     fn with(base: String, token: Token, jurisdiction: Option<&'static str>) -> Self {
@@ -87,8 +89,7 @@ impl Sdk {
         let unavailable = || Status::unavailable("provider credential unavailable");
         let token = match &self.token {
             Token::File(file) => file.read(4096).await.map_err(|_| unavailable())?,
-            #[cfg(test)]
-            Token::Fixture(token) => token.clone(),
+            Token::Fixed(token) => token.clone(),
         };
         let mut cached = self.client.lock().expect("client cache poisoned");
         if let Some((current, client)) = cached.as_ref()
@@ -453,15 +454,19 @@ impl Want {
     }
 }
 
+fn valid_target(zone: &str, suffix: &str) -> bool {
+    valid_id(zone)
+        && suffix.len() <= 180
+        && suffix.contains('.')
+        && suffix.split('.').all(dns_label)
+}
+
 impl Cloudflare {
     pub async fn open(settings: Settings) -> anyhow::Result<Self> {
         settings.naming.validate()?;
         settings.features.validate(FEATURES)?;
         ensure!(
-            valid_id(&settings.zone)
-                && settings.suffix.len() <= 180
-                && settings.suffix.contains('.')
-                && settings.suffix.split('.').all(dns_label),
+            valid_target(&settings.zone, &settings.suffix),
             "invalid Cloudflare target zone"
         );
         Ok(Self {

@@ -71,6 +71,43 @@ A tunnel CNAME and address records cannot share a name. Use a token with Zone
 DNS Edit and Zone Read on the zone, plus Account Cloudflare Tunnel Edit when
 `tunnel` is on.
 
+## Live DNS settings
+
+For operator-managed DNS, set `SPITZLI_CLOUDFLARE_LIVE` on
+`cloudflare-provider` to an absolute path such as
+`/run/cloudflare-live/current.json`. Mount the entire private tmpfs directory
+read-only in the provider. Give only the trusted operator write access. Use
+the provider UID, mode 0600 and an atomic rename within that directory.
+The provider pins the directory and opens the file anew for each DNS RPC
+and status probe. Single-file bind mounts can remain on the old inode.
+
+```json
+{
+  "revision": 0,
+  "zone": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "suffix": "apps.example.com",
+  "features": ["address"],
+  "token": null
+}
+```
+
+All five keys are required. The revision is a nonnegative JSON-safe integer.
+The writer owns concurrency checks and revision history. The zone is a
+lowercase 32-digit hexadecimal ID. The suffix must be a DNS name in that
+zone. Keep `address` enabled and include each optional feature at most once.
+An explicit null uses the deployment's token file. An inline replacement token
+is private to this in-memory document. Never store it in Git, logs or a
+ConfigMap. Keep the startup YAML and its fallback token valid.
+
+Each mutation obtains the shared writer lock before reading its configuration.
+Already running requests finish with their selected settings. An absent,
+unsafe or invalid file fails closed, and the status probe reports unavailable.
+To roll back, atomically publish a complete previous document. Keep the
+original zone and account until all affected records have been migrated.
+The operator must prevent changes that would leave existing instances
+unreachable. Omitting the environment variable retains startup configuration.
+The R2 process is independent.
+
 ## R2 buckets
 
 Every bucket is created in the EU jurisdiction (location hint `weur`), and only

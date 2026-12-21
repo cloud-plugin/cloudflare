@@ -243,8 +243,10 @@ dependencies = [
  "plugin-server",
  "reqwest 0.13.5",
  "ring",
+ "rustix",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tonic",
  "tracing",
@@ -252,6 +254,7 @@ dependencies = [
  "url",
  "wire",
  "yaml_serde",
+ "zeroize",
 ]
 
 [[package]]

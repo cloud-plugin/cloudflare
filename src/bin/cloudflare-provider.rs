@@ -1,5 +1,5 @@
 use cloud_plugin_cloudflare::{
-    cloudflare::{Cloudflare, Settings},
+    cloudflare::{Cloudflare, LiveDns, Settings},
     config_path, read_settings, shutdown,
 };
 use wire::dns::dns_server::DnsServer;
@@ -11,6 +11,8 @@ async fn main() -> anyhow::Result<()> {
     let settings: Settings = read_settings(&path)?;
     let transport = settings.transport.clone();
     let provider = Cloudflare::open(settings).await?;
+    let live_path = std::env::var_os("SPITZLI_CLOUDFLARE_LIVE").map(std::path::PathBuf::from);
+    let provider = LiveDns::new(provider, live_path.as_deref())?;
     let probe = provider.clone();
     transport
         .bind("cloudflare", "Cloudflare DNS", move || {
